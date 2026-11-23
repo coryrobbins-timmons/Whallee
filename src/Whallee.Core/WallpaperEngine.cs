@@ -21,6 +21,16 @@ public sealed class WallpaperEngine : IDisposable
     private readonly Random _random;
     private readonly JobObjectGuard _guard = new();
     private readonly List<HostWindow> _hosts = new();
+
+    /// <summary>
+    /// Which host window each running player renders into. _hosts and _active are NOT parallel - a
+    /// player that died at startup leaves its window behind - so a carried-over player's window has
+    /// to be looked up, not inferred by index. See PlayerCarryOver.
+    /// </summary>
+    private readonly Dictionary<MpvHost, HostWindow> _hostOf = new();
+
+    /// <summary>The scaling the live players were launched with; a change forces a relaunch.</summary>
+    private ScalingMode? _launchedScaling;
     private readonly List<ActivePlayer> _active = new();
     private readonly List<string> _errors = new();
     private readonly Action<string>? _onStartFailure;
@@ -127,7 +137,11 @@ public sealed class WallpaperEngine : IDisposable
     /// Plain bools are correct: every caller is the pump thread, so this is single-threaded by
     /// construction. Do not add locks or Interlocked.
     /// </remarks>
-    public void Start() => Run(hard: true);
+    public void Start()
+    {
+        _keepShuffleClips = null;
+        Run(hard: true);
+    }
 
     /// <summary>
     /// Re-attaches after a CONFIG edit — a different clip, a different scaling mode — WITHOUT the
@@ -145,7 +159,22 @@ public sealed class WallpaperEngine : IDisposable
     /// relative to the icon layer and has never run on any machine here. Callers do not choose —
     /// they ask for a config change and this decides.
     /// </remarks>
-    public void ApplyChange() => Run(hard: !CanSwapInPlace());
+    public void ApplyChange()
+    {
+        // SNAPSHOT WHAT IS PLAYING, so Shuffle-mode displays keep their clip through a config
+        // change (see ClipResolver.Resolve). Taken here, before Run, because the hard fallback stops
+        // every player first and the information would be gone by the time clips are resolved.
+        _keepShuffleClips = _active.ToDictionary(
+            a => a.Display.DeviceName, a => a.ClipPath, StringComparer.OrdinalIgnoreCase);
+
+        Run(hard: !CanSwapInPlace());
+    }
+
+    /// <summary>
+    /// What each display was playing when the latest config change was requested; null for a start
+    /// or restart, which re-roll Shuffle-mode displays as they always have.
+    /// </summary>
+    private Dictionary<string, string>? _keepShuffleClips;
 
     /// <summary>
     /// Whether the overlapped swap is safe right now. Conservative on purpose — every "no" costs
@@ -362,11 +391,22 @@ public sealed class WallpaperEngine : IDisposable
         // back, not retire it in favour of a half-built generation. Starting from false would blank
         // the desktop on any unexpected throw.
         var keepOutgoing = true;
+
+        // OUTGOING PLAYERS THAT STAY, untouched, because their display's clip did not change (see
+        // PlayerCarryOver). They are deliberately kept OUT of _active and _hosts until the very
+        // end: settle, align and reveal below then only ever see the NEWLY launched players - so a
+        // kept display is never paused, seeked or re-shown - and a rollback, which restores the
+        // whole outgoing generation, cannot retire them by mistake.
+        var carried = new List<ActivePlayer>();
         try
         {
-            BuildPlayers(_layer!);
+            carried = BuildPlayers(_layer!, outgoingActive);
             VerifyPlayersStarted();
-            keepOutgoing = _active.Count == 0;
+
+            // Kept players count as a working screen: a pass that changed one display and kept the
+            // other two has earned it even if that one launch failed - the rollback branch is for
+            // when NOTHING would be left showing.
+            keepOutgoing = _active.Count == 0 && carried.Count == 0;
 
             // REVEALED BEFORE THE OUTGOING GENERATION IS RETIRED, in the try rather than after it,
             // so the new video is already on screen and in front when the old windows go. That
@@ -389,6 +429,7 @@ public sealed class WallpaperEngine : IDisposable
             {
                 if (keepOutgoing)
                 {
+                    foreach (var gone in _active) _hostOf.Remove(gone.Player);
                     Retire(_hosts, _active);
                     _hosts.Clear();
                     _active.Clear();
@@ -397,7 +438,17 @@ public sealed class WallpaperEngine : IDisposable
                 }
                 else
                 {
+                    // Lift the kept players (and their windows) out of the outgoing generation
+                    // before retiring the rest, then add them to the live one.
+                    var keptHosts = carried.Select(a => _hostOf[a.Player]).ToList();
+                    outgoingActive.RemoveAll(a => carried.Contains(a));
+                    outgoingHosts.RemoveAll(h => keptHosts.Contains(h));
+
+                    foreach (var gone in outgoingActive) _hostOf.Remove(gone.Player);
                     Retire(outgoingHosts, outgoingActive);
+
+                    _active.AddRange(carried);
+                    _hosts.AddRange(keptHosts);
                 }
             });
 
@@ -451,8 +502,15 @@ public sealed class WallpaperEngine : IDisposable
     /// Attaches one player per display into <paramref name="layer"/>. Shared by both paths — the
     /// only difference between them is what happens before and after this runs.
     /// </summary>
-    private void BuildPlayers(DesktopLayerInfo layer)
+    /// <param name="carryFrom">
+    /// The outgoing generation, on the swap path only. A display whose player can be kept (see
+    /// <see cref="PlayerCarryOver"/>) is NOT launched; its outgoing player is returned instead, for
+    /// SwapOnce to keep. Null on the hard path, where everything has already been stopped.
+    /// </param>
+    /// <returns>The outgoing players to keep. Never part of _active or _hosts on return.</returns>
+    private List<ActivePlayer> BuildPlayers(DesktopLayerInfo layer, IReadOnlyList<ActivePlayer>? carryFrom = null)
     {
+        var carried = new List<ActivePlayer>();
         // Listed ONCE per pass rather than once per display. This is Directory.EnumerateFiles over
         // a OneDrive-backed folder running on the pump thread, so three displays meant three
         // chances to block on a sync. ClipResolver's injected delegate is untouched — every
@@ -468,7 +526,7 @@ public sealed class WallpaperEngine : IDisposable
         if (listFailure is not null)
         {
             _errors.Add($"could not list {_config.LibraryFolder}: {listFailure.Message}");
-            return;
+            return carried;
         }
 
         var resolver = new ClipResolver(_ => libraryFiles, _random);
@@ -479,6 +537,11 @@ public sealed class WallpaperEngine : IDisposable
         var windowsMs = 0L;
         var mpvMs = 0L;
 
+        // TWO PHASES: resolve every display's clip first, then launch. The carry-over decision
+        // needs the whole picture - whether ANOTHER display is about to start the same clip - so it
+        // cannot be made one display at a time. The Random is consumed in the same display order as
+        // before, so picks are unchanged.
+        var planned = new List<(int Ordinal, DisplayInfo Display, string Clip)>();
         for (var ordinal = 0; ordinal < displays.Count; ordinal++)
         {
             var display = displays[ordinal];
@@ -489,13 +552,46 @@ public sealed class WallpaperEngine : IDisposable
                 // the whole pass — including displays that had already succeeded — in direct
                 // contradiction of the comment in the catch below.
                 var assignment = MatchAssignment(display);
-                var clip = resolver.Resolve(assignment, _config.LibraryFolder);
+                var clip = resolver.Resolve(assignment, _config.LibraryFolder,
+                    _keepShuffleClips?.GetValueOrDefault(display.DeviceName));
                 if (clip is null)
                 {
                     _errors.Add($"{display.DeviceName}: no playable clip in {_config.LibraryFolder}");
                     continue;
                 }
 
+                planned.Add((ordinal, display, clip));
+            }
+            catch (Exception ex)
+            {
+                _errors.Add($"{display.DeviceName}: {ex.Message}");
+            }
+        }
+
+        var keep = carryFrom is null
+            ? new HashSet<string>()
+            : PlayerCarryOver.Decide(
+                planned.Select(p => new PlayerCarryOver.Incoming(p.Display.DeviceName, p.Clip)).ToList(),
+                carryFrom.Select(a => new PlayerCarryOver.Outgoing(
+                    a.Display.DeviceName, a.ClipPath, SafeIsRunning(a.Player))).ToList(),
+                scalingUnchanged: _launchedScaling == _config.Scaling);
+
+        foreach (var (ordinal, display, clip) in planned)
+        {
+            if (keep.Contains(display.DeviceName))
+            {
+                var outgoing = carryFrom!.First(a =>
+                    string.Equals(a.Display.DeviceName, display.DeviceName, StringComparison.OrdinalIgnoreCase));
+                if (_hostOf.ContainsKey(outgoing.Player))
+                {
+                    carried.Add(outgoing);
+                    continue;
+                }
+                // No known window for it (should not happen) - fall through and relaunch.
+            }
+
+            try
+            {
                 // HIDDEN until RevealPlayers. It paints nothing until mpv is rendering into it, and
                 // an empty window is a hole showing Explorer's wallpaper.
                 var windowWatch = System.Diagnostics.Stopwatch.StartNew();
@@ -513,6 +609,7 @@ public sealed class WallpaperEngine : IDisposable
                 mpvMs += mpvWatch.ElapsedMilliseconds;
 
                 _active.Add(new ActivePlayer(display, clip, player));
+                _hostOf[player] = host;
             }
             catch (Exception ex)
             {
@@ -521,8 +618,17 @@ public sealed class WallpaperEngine : IDisposable
             }
         }
 
+        _launchedScaling = _config.Scaling;
         _profile.Record("createWindows", windowsMs);
         _profile.Record("launchMpv", mpvMs);
+        _profile.Record("kept", carried.Count);
+        return carried;
+    }
+
+    private static bool SafeIsRunning(MpvHost player)
+    {
+        try { return player.IsRunning; }
+        catch (Exception) { return false; }   // a disposed Process throws; treat it as dead
     }
 
     /// <summary>
@@ -764,6 +870,7 @@ public sealed class WallpaperEngine : IDisposable
         _active.Clear();
         foreach (var host in _hosts) host.Dispose();
         _hosts.Clear();
+        _hostOf.Clear();
     }
 
     public void Dispose()

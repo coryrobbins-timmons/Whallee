@@ -19,6 +19,42 @@ public class ClipResolverTests
         Assert.Equal(@"C:\clips\b.mp4", resolver.Resolve(assignment, Library));
     }
 
+    /// <summary>
+    /// The 2026-11-23 bug: shuffling Display 1 re-rolled a Shuffle-mode Display 2, because every
+    /// pass relaunches every player. A config-change pass passes what is playing, and it is kept.
+    /// </summary>
+    [Theory]
+    [InlineData(1)]
+    [InlineData(2)]
+    [InlineData(99)]
+    public void Shuffle_KeepsTheClipAlreadyPlayingOnAConfigChange(int seed)
+    {
+        var resolver = new ClipResolver(
+            _ => new[] { @"C:\clips\a.mp4", @"C:\clips\b.mp4", @"C:\clips\c.mp4" }, new Random(seed));
+        var assignment = new DisplayAssignment { Mode = DisplayMode.Shuffle };
+
+        Assert.Equal(@"C:\clips\b.mp4", resolver.Resolve(assignment, Library, @"c:\CLIPS\b.mp4"));
+    }
+
+    [Fact]
+    public void Shuffle_RerollsWhenTheKeptClipIsGone()
+    {
+        var resolver = ResolverOver(@"C:\clips\a.mp4");
+        var assignment = new DisplayAssignment { Mode = DisplayMode.Shuffle };
+
+        Assert.Equal(@"C:\clips\a.mp4", resolver.Resolve(assignment, Library, @"C:\clips\deleted.mp4"));
+    }
+
+    /// <summary>A pin is the owner's explicit choice and always wins over what was playing.</summary>
+    [Fact]
+    public void Pinned_IgnoresTheClipAlreadyPlaying()
+    {
+        var resolver = ResolverOver(@"C:\clips\a.mp4", @"C:\clips\b.mp4");
+        var assignment = new DisplayAssignment { Mode = DisplayMode.Pinned, PinnedPath = "a.mp4" };
+
+        Assert.Equal(@"C:\clips\a.mp4", resolver.Resolve(assignment, Library, @"C:\clips\b.mp4"));
+    }
+
     [Fact]
     public void Pinned_MissingFile_FallsBackToAnotherClip()
     {

@@ -19,11 +19,25 @@ public sealed class ClipResolver
     /// <exception cref="ArgumentException">
     /// The assignment pins an absolute path that lies outside <paramref name="libraryFolder"/>.
     /// </exception>
-    public string? Resolve(DisplayAssignment assignment, string libraryFolder)
+    /// <param name="keepIfShuffling">
+    /// The clip this display is playing right now, when the pass is a config change rather than a
+    /// start. A Shuffle-mode display keeps it (if it is still in the library) instead of re-rolling -
+    /// otherwise shuffling or applying a clip to ONE display re-rolls every Shuffle-mode display too,
+    /// because every pass relaunches every player. Owner-reported 2026-11-23. Ignored for pins.
+    /// </param>
+    public string? Resolve(DisplayAssignment assignment, string libraryFolder, string? keepIfShuffling = null)
     {
         var candidates = _listFiles(libraryFolder);
         if (candidates.Count == 0)
             return null;
+
+        if (assignment.Mode == DisplayMode.Shuffle && keepIfShuffling is not null)
+        {
+            var kept = candidates.FirstOrDefault(
+                c => string.Equals(c, keepIfShuffling, StringComparison.OrdinalIgnoreCase));
+            if (kept is not null)
+                return kept;
+        }
 
         if (assignment.Mode == DisplayMode.Pinned && !string.IsNullOrWhiteSpace(assignment.PinnedPath))
         {
