@@ -26,6 +26,17 @@ Start with Windows, the app and tray icon, and pause-on-fullscreen / pause-on-ba
 standing ruling 5. Four items were raised by the owner while testing it and head this list; the
 older items follow.
 
+- **A newly launched player can freeze on its first frame — open, cause unknown.** Seen once,
+  2026-12-04 08:12:58: "BMW City" applied to Display 2 (`\\.\DISPLAY5`) alone; the swap kept
+  Displays 1 and 3 running (`kept 2`), launched one player, and logged sync `paused 1, seeked 1,
+  resumed 1, retried 1` with no error — yet that player showed BMW City stuck on a still frame while
+  the other two played. The governor logged no pause. Not reproduced since. Suspects, unproven: the
+  single-player sync's resume not landing, or a decode stall on a large (635 MB) clip; it was the
+  first single-display apply after the player carry-over shipped (commit 3567245). A watchdog that
+  polled `time-pos` every 2 s and rewound stuck players was built and **removed at the owner's
+  request** — continuous pipe polling risks tripping corporate endpoint (IT) monitoring. If it
+  recurs, probe the frozen player over IPC *before* restarting Whallee (`pause`, `core-idle`,
+  `paused-for-cache`, `time-pos` read twice), and note the time so the log line can be found.
 - ~~**Players are never synchronised across displays.**~~ **Shipped 2026-09-18, superseded
   2026-09-22.** The first fix seeked every player to zero before the reveal. Measurement on
   2026-09-21 disproved it: the players were already at zero (or hadn't started at all) when seeked,
