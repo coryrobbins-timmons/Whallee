@@ -26,7 +26,14 @@ Start with Windows, the app and tray icon, and pause-on-fullscreen / pause-on-ba
 standing ruling 5. Four items were raised by the owner while testing it and head this list; the
 older items follow.
 
-- **A newly launched player can freeze on its first frame — open, cause unknown.** Seen once,
+- ~~**A newly launched player can freeze on its first frame.**~~ **Fixed 2026-12-07.** Caught live
+  on Display 1: the probe showed `pause=true core-idle=true time-pos=0.00`, a healthy player left
+  paused, and one resume freed it. Cause: PlayerSync sent pause, seek and resume on a NEW pipe
+  connection each, and mpv does not order commands across connections, so a pause could land after
+  its resume (likeliest with one player, where the burst is milliseconds). Its verify read
+  `time-pos`, and a player paused before starting also reads 0.00, so it passed. Now one connection
+  per player for the burst (`MpvIpc.OpenSession`) and verify reads the `pause` property itself. The
+  original report follows. Seen once,
   2026-12-04 08:12:58: "BMW City" applied to Display 2 (`\\.\DISPLAY5`) alone; the swap kept
   Displays 1 and 3 running (`kept 2`), launched one player, and logged sync `paused 1, seeked 1,
   resumed 1, retried 1` with no error — yet that player showed BMW City stuck on a still frame while

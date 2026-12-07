@@ -81,6 +81,26 @@ public static class MpvIpc
     /// <summary>Marks the reply that answers <see cref="TimePosRequest"/>.</summary>
     public const string TimePosRequestId = "\"request_id\":7";
 
+    /// <summary>Asks a player whether it is paused. Its own request_id, like TimePosRequest.</summary>
+    /// <remarks>
+    /// ADDED 2026-12-07. PlayerSync used to judge "did the resume take?" from time-pos alone, and a
+    /// player paused while still at 0.00 looks exactly like one that has not started yet - so a
+    /// stranded pause passed the check. Asking for the property itself cannot be fooled that way.
+    /// </remarks>
+    public const string PauseRequest =
+        "{\"command\":[\"get_property\",\"pause\"],\"request_id\":8}";
+
+    public const string PauseRequestId = "\"request_id\":8";
+
+    /// <summary>True or false from mpv's reply to <see cref="PauseRequest"/>; null for anything else.</summary>
+    public static bool? ParsePause(string? reply)
+    {
+        if (string.IsNullOrWhiteSpace(reply)) return null;
+        if (reply.Contains("\"data\":true", StringComparison.Ordinal)) return true;
+        if (reply.Contains("\"data\":false", StringComparison.Ordinal)) return false;
+        return null;
+    }
+
     /// <summary>The JSON line that pauses or resumes a player.</summary>
     /// <remarks>
     /// THE BOOLEAN IS WRITTEN OUT BY HAND rather than interpolated. Interpolating a bool yields
@@ -180,7 +200,18 @@ public static class MpvIpc
     /// same pipe. Taking the first line that arrives would read an event as the answer and report a
     /// position that was never asked for.
     /// </remarks>
-    public static async Task<double?> QueryTimePosAsync(string pipeName, CancellationToken cancellationToken)
+    public static async Task<double?> QueryTimePosAsync(string pipeName, CancellationToken cancellationToken) =>
+        ParseTimePos(await QueryAsync(pipeName, TimePosRequest, TimePosRequestId, cancellationToken)
+            .ConfigureAwait(false));
+
+    /// <summary>Asks one player whether it is paused. Null when unanswered. Never throws; blocks.</summary>
+    public static async Task<bool?> QueryPauseAsync(string pipeName, CancellationToken cancellationToken) =>
+        ParsePause(await QueryAsync(pipeName, PauseRequest, PauseRequestId, cancellationToken)
+            .ConfigureAwait(false));
+
+    /// <summary>Sends one request and returns the reply line carrying <paramref name="requestId"/>.</summary>
+    private static async Task<string?> QueryAsync(
+        string pipeName, string requestLine, string requestId, CancellationToken cancellationToken)
     {
         try
         {
@@ -191,7 +222,7 @@ public static class MpvIpc
             using var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.InOut);
             await pipe.ConnectAsync(ConnectTimeoutMs, token).ConfigureAwait(false);
 
-            var request = Encoding.UTF8.GetBytes(TimePosRequest + "\n");
+            var request = Encoding.UTF8.GetBytes(requestLine + "\n");
             await pipe.WriteAsync(request, token).ConfigureAwait(false);
             await pipe.FlushAsync(token).ConfigureAwait(false);
 
@@ -215,8 +246,8 @@ public static class MpvIpc
                 var candidate = line.ToString();
                 line.Clear();
 
-                if (candidate.Contains(TimePosRequestId, StringComparison.Ordinal))
-                    return ParseTimePos(candidate);
+                if (candidate.Contains(requestId, StringComparison.Ordinal))
+                    return candidate;
             }
 
             return null;
@@ -224,6 +255,71 @@ public static class MpvIpc
         catch (Exception)
         {
             return null;
+        }
+    }
+
+    /// <summary>
+    /// Opens ONE connection to a player for a sequence of commands that must land in order. Null
+    /// when the player could not be reached. Never throws; blocks.
+    /// </summary>
+    /// <remarks>
+    /// WHY ONE CONNECTION, found 2026-12-07 with a frozen player still running. <see cref="Send"/>
+    /// opens a new connection per command, and mpv serves each IPC client independently, so two
+    /// commands sent on two connections are NOT guaranteed to be processed in the order they were
+    /// sent. PlayerSync sent pause, seek and resume back to back that way; a pause processed after
+    /// its resume left a display frozen on its first frame (seen twice, both single-display
+    /// changes, where the whole burst takes a few milliseconds). Lines on one connection are read
+    /// and executed in order, which is the guarantee the burst needs.
+    /// </remarks>
+    public static Session? OpenSession(string pipeName)
+    {
+        try
+        {
+            var pipe = new NamedPipeClientStream(".", pipeName, PipeDirection.Out);
+            try
+            {
+                pipe.Connect(ConnectTimeoutMs);
+                return new Session(pipe);
+            }
+            catch
+            {
+                pipe.Dispose();
+                throw;
+            }
+        }
+        catch (Exception)
+        {
+            return null;
+        }
+    }
+
+    /// <summary>One open connection to a player. See <see cref="OpenSession"/>.</summary>
+    public sealed class Session : IDisposable
+    {
+        private readonly NamedPipeClientStream _pipe;
+
+        internal Session(NamedPipeClientStream pipe) => _pipe = pipe;
+
+        /// <summary>Writes one command line. False when the write failed. Never throws.</summary>
+        public bool Send(string command)
+        {
+            try
+            {
+                var bytes = Encoding.UTF8.GetBytes(command + "\n");
+                _pipe.Write(bytes, 0, bytes.Length);
+                _pipe.Flush();
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;
+            }
+        }
+
+        public void Dispose()
+        {
+            try { _pipe.Dispose(); }
+            catch (Exception) { }
         }
     }
 }

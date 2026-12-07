@@ -28,6 +28,12 @@ public static class PlayerSync
     public static readonly TimeSpan PollInterval = TimeSpan.FromMilliseconds(15);
 
     /// <summary>
+    /// How long Phase 5 waits before asking whether each resume took. Long enough for mpv to execute
+    /// lines already written to its pipe; short against BurstAllowance.
+    /// </summary>
+    public static readonly TimeSpan VerifyDelay = TimeSpan.FromMilliseconds(50);
+
+    /// <summary>
     /// The cap on how long Phase 1 of <see cref="AlignAsync"/> will wait for the players to start
     /// playing, enforced by AlignAsync itself.
     /// </summary>
@@ -77,6 +83,11 @@ public static class PlayerSync
     /// exactly the moment a late-but-successful Phase 1 handed off to the burst, which then ran in
     /// full view after RevealPlayers had already shown the windows - a visible freeze/jump, and
     /// exactly what this constant exists to stop.
+    /// </remarks>
+    /// <remarks>
+    /// 2026-12-07: the burst now opens ONE connection per player (one connect, not three) and
+    /// verifies with a pause query after VerifyDelay. That is cheaper than the three connects this
+    /// budgets for, so the allowance is unchanged rather than re-derived.
     /// </remarks>
     public static readonly TimeSpan BurstAllowance = TimeSpan.FromMilliseconds(
         3 * MpvIpc.ReadTimeoutMs + 3 * MpvIpc.ConnectTimeoutMs);
@@ -184,46 +195,65 @@ public static class PlayerSync
             // for why that boundary is correct.
             if (cancellationToken.IsCancellationRequested) return new ReleaseReport(false, 0, 0, 0, 0);
 
+            // ONE CONNECTION PER PLAYER FOR THE WHOLE BURST, so its pause, seek and resume are
+            // executed in the order sent. Separate connections per command (MpvIpc.Send) carry no
+            // ordering guarantee, and a pause landing after its resume froze a display on
+            // 2026-12-04 and again on 2026-12-07. See MpvIpc.OpenSession.
+            var sessions = new Dictionary<string, MpvIpc.Session>(StringComparer.Ordinal);
             var paused = new List<string>(pipeNames.Count);
             var seeked = 0;
             var resumed = 0;
             var retried = 0;
             try
             {
-                // PHASE 2 - PAUSE, remembering exactly who accepted it.
+                // PHASE 2 - PAUSE, remembering exactly who accepted it. A player whose connection
+                // will not open is never paused, so it is never at risk of being left paused.
                 foreach (var pipeName in pipeNames)
-                    if (MpvIpc.Send(pipeName, MpvIpc.PauseCommand(true))) paused.Add(pipeName);
+                {
+                    if (MpvIpc.OpenSession(pipeName) is not { } session) continue;
+                    sessions[pipeName] = session;
+                    if (session.Send(MpvIpc.PauseCommand(true))) paused.Add(pipeName);
+                }
 
                 // PHASE 3 - SEEK. Paused players hold position, so this is what closes the gap.
                 foreach (var pipeName in paused)
-                    if (MpvIpc.Send(pipeName, MpvIpc.SeekToStartCommand)) seeked++;
+                    if (sessions[pipeName].Send(MpvIpc.SeekToStartCommand)) seeked++;
 
                 // PHASE 4 - RESUME, back to back. About 5 ms apart instead of the ~300 ms that
                 // staggered launch produced.
                 foreach (var pipeName in paused)
-                    if (MpvIpc.Send(pipeName, MpvIpc.PauseCommand(false))) resumed++;
+                    if (sessions[pipeName].Send(MpvIpc.PauseCommand(false))) resumed++;
 
-                // PHASE 5 - VERIFY. A running player has moved off zero; one still at zero did not
-                // take the resume. Give those one more attempt - a frozen display is the failure
-                // this design exists to avoid, and one retry is cheap insurance against it.
-                var after = new double?[paused.Count];
-                for (var i = 0; i < paused.Count; i++)
-                    after[i] = await MpvIpc.QueryTimePosAsync(paused[i], CancellationToken.None)
+                // PHASE 5 - VERIFY BY ASKING, NOT BY INFERRING. This used to read time-pos and call
+                // anything still at 0.00 "stalled" - but a player paused before it had started also
+                // sits at 0.00, so that check could not tell the two apart. Reading the pause
+                // property itself can. A short settle first, so mpv has executed the lines above.
+                await Task.Delay(VerifyDelay).ConfigureAwait(false);
+                foreach (var pipeName in paused)
+                {
+                    var isPaused = await MpvIpc.QueryPauseAsync(pipeName, CancellationToken.None)
                         .ConfigureAwait(false);
 
-                foreach (var index in StalledIndexes(after))
-                {
-                    MpvIpc.Send(paused[index], MpvIpc.PauseCommand(false));
-                    retried++;
+                    // Unanswered counts as still paused: one more resume is harmless, a missed one
+                    // is a frozen screen.
+                    if (isPaused != false)
+                    {
+                        sessions[pipeName].Send(MpvIpc.PauseCommand(false));
+                        retried++;
+                    }
                 }
             }
             finally
             {
                 // BELT AND BRACES, AND NOT REDUNDANT. Phase 4 may have been interrupted by an
-                // exception, or a resume may simply not have landed. Resuming is idempotent; a
-                // display left paused is not recoverable without another pass.
+                // exception. Sent on the SAME connection, so it is executed after the pause it
+                // undoes; through a fresh connection only if that one is gone. Resuming is
+                // idempotent; a display left paused is not recoverable without another pass.
                 foreach (var pipeName in paused)
-                    MpvIpc.Send(pipeName, MpvIpc.PauseCommand(false));
+                    if (!sessions[pipeName].Send(MpvIpc.PauseCommand(false)))
+                        MpvIpc.Send(pipeName, MpvIpc.PauseCommand(false));
+
+                foreach (var session in sessions.Values) session.Dispose();
             }
 
             return new ReleaseReport(true, paused.Count, seeked, resumed, retried);

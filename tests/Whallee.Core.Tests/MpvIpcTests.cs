@@ -91,4 +91,59 @@ public class MpvIpcTests
     [Fact]
     public void TheSeekCommandCarriesNoNewlineOfItsOwn() =>
         Assert.DoesNotContain("\n", MpvIpc.SeekToStartCommand);
+
+    [Theory]
+    [InlineData("{\"data\":true,\"request_id\":8,\"error\":\"success\"}", true)]
+    [InlineData("{\"data\":false,\"request_id\":8,\"error\":\"success\"}", false)]
+    [InlineData("{\"request_id\":8,\"error\":\"property unavailable\"}", null)]
+    [InlineData("", null)]
+    [InlineData(null, null)]
+    public void ReadsThePauseStateOutOfMpvsReply(string? reply, bool? expected) =>
+        Assert.Equal(expected, MpvIpc.ParsePause(reply));
+
+    /// <summary>The two queries must never answer each other: their replies share one pipe.</summary>
+    [Fact]
+    public void PauseAndTimePosQueriesUseDifferentRequestIds() =>
+        Assert.NotEqual(MpvIpc.PauseRequestId, MpvIpc.TimePosRequestId);
+
+    /// <summary>
+    /// The 2026-12-07 fix: a session carries pause, seek and resume as consecutive lines on ONE
+    /// connection, in the order sent - which is what keeps a pause from landing after its resume.
+    /// Checked against a real named pipe standing in for mpv.
+    /// </summary>
+    [Fact]
+    public async Task ASessionDeliversItsCommandsInOrderOnOneConnection()
+    {
+        var name = "whallee-test-" + Guid.NewGuid().ToString("N");
+        // A real buffer, and the reader started BEFORE the writes: a zero-buffer pipe makes each
+        // write wait for a read, which deadlocks a test that only reads at the end.
+        await using var server = new System.IO.Pipes.NamedPipeServerStream(
+            name, System.IO.Pipes.PipeDirection.In, 1, System.IO.Pipes.PipeTransmissionMode.Byte,
+            System.IO.Pipes.PipeOptions.Asynchronous, inBufferSize: 4096, outBufferSize: 4096);
+
+        var accept = server.WaitForConnectionAsync();
+        var session = MpvIpc.OpenSession(name);
+        Assert.NotNull(session);
+        await accept.WaitAsync(TimeSpan.FromSeconds(5));
+
+        using var reader = new StreamReader(server);
+        var received = reader.ReadToEndAsync();
+
+        Assert.True(session!.Send(MpvIpc.PauseCommand(true)));
+        Assert.True(session.Send(MpvIpc.SeekToStartCommand));
+        Assert.True(session.Send(MpvIpc.PauseCommand(false)));
+        session.Dispose();
+
+        var lines = (await received.WaitAsync(TimeSpan.FromSeconds(5)))
+            .Split('\n', StringSplitOptions.RemoveEmptyEntries);
+
+        Assert.Equal(new[]
+        {
+            MpvIpc.PauseCommand(true), MpvIpc.SeekToStartCommand, MpvIpc.PauseCommand(false)
+        }, lines);
+    }
+
+    [Fact]
+    public void ASessionToAPlayerThatIsNotThereIsNull() =>
+        Assert.Null(MpvIpc.OpenSession("whallee-test-missing-" + Guid.NewGuid().ToString("N")));
 }
